@@ -45,6 +45,11 @@ ARCHIVE_NAME_RE = re.compile(r"^sd(?:_dlc\d+)?\.bhd$", re.IGNORECASE)
 BDT_NAME_RE = re.compile(r"^sd(?:_dlc\d+)?\.bdt$", re.IGNORECASE)
 MIN_MATCH_RATIO = 1.0
 BACKUP_SCHEMA = 1
+BACKUP_CONFIG_SCHEMA = 1
+BACKUP_SUBDIRECTORY = "ERPT-BR-backups"
+# Sem caminhos longos no Windows (MAX_PATH 260), o maior arquivo do backup
+# soma cerca de 134 caracteres à raiz.
+MAX_BACKUP_ROOT_LENGTH = 120
 COPY_BUFFER_SIZE = 8 * 1024 * 1024
 MAX_BHD_FILE_SIZE = 64 * 1024 * 1024
 BHD_INTEGRITY_STRICT = "strict"
@@ -73,6 +78,14 @@ class LegacyBackupError(PatcherError):
 
 class BackupError(PatcherError):
     """Falha ao criar, validar ou restaurar o backup."""
+
+
+class BackupLocationError(BackupError):
+    """A pasta de backup escolhida não pode ser usada."""
+
+
+class BackupUnverifiedError(BackupLocationError):
+    """Não foi possível conferir o backup da pasta que seria abandonada."""
 
 
 class ArchiveProfileError(CompatibilityError, BackupError):
@@ -2322,6 +2335,7 @@ class BackupManager:
         log: Callable[[str], None] | None = None,
         precommit_guard: Callable[[], None] | None = None,
         expected_original_sha256: Mapping[str, str] | None = None,
+        lock_root: Path | None = None,
     ) -> None:
         if not archives:
             raise BackupError("Nenhum arquivo BDT seria modificado.")
@@ -2369,7 +2383,7 @@ class BackupManager:
         self.manifest_path = self.directory / "manifest.json"
         # One account-global lock also serializes a library while its Steam path
         # is being moved. Separate Windows accounts are documented as unsupported.
-        self.lock_path = self.backup_root / ".operation.lock"
+        self.lock_path = (lock_root or self.backup_root) / ".operation.lock"
 
     def operation_lock(self) -> GameOperationLock:
         return GameOperationLock(self.lock_path)
@@ -3403,9 +3417,10 @@ class BackupManager:
         free = shutil.disk_usage(self.backup_root).free
         if free < needed:
             raise BackupError(
-                "Espaco insuficiente para o backup seguro: "
+                f"Espaco insuficiente para o backup seguro em '{self.backup_root}': "
                 f"necessario {needed / (1024**3):.2f} GiB; "
-                f"disponivel {free / (1024**3):.2f} GiB."
+                f"disponivel {free / (1024**3):.2f} GiB. Libere espaço ou escolha "
+                "outra pasta no campo 'Pasta do backup'."
             )
 
         # Bind the baseline to the exact bytes observed before the first copy.
@@ -3720,11 +3735,15 @@ class PatchEngine:
         precommit_guard: Callable[[], None] | None = None,
         archive_profile: GameArchiveProfile | None = None,
         archive_profiles: Sequence[GameArchiveProfile] = (),
+        lock_root: str | Path | None = None,
+        operation_guard: Callable[[], None] | None = None,
     ) -> None:
         self.game_dir = Path(game_dir).resolve()
         self.sd_dir = self.game_dir / "sd"
         self.log = log or (lambda _message: None)
         self.backup_root = Path(backup_root) if backup_root is not None else None
+        self.lock_root = Path(lock_root) if lock_root is not None else None
+        self.operation_guard = operation_guard or (lambda: None)
         self.precommit_guard = precommit_guard or (lambda: None)
         self.required_archive_profile = archive_profile
         self.known_archive_profiles = tuple(archive_profiles)
@@ -3790,7 +3809,7 @@ class PatchEngine:
             "recovery_required",
         }
         actions: dict[Path, tuple[Path, tuple[int, int], str]] = {}
-        with GameOperationLock(backup_root / ".operation.lock"):
+        with GameOperationLock((self.lock_root or backup_root) / ".operation.lock"):
             for manifest_path in game_root.glob("*/manifest.json"):
                 try:
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -4305,6 +4324,7 @@ class PatchEngine:
             log=self.log,
             precommit_guard=self.precommit_guard,
             expected_original_sha256=expected_original,
+            lock_root=self.lock_root,
         )
 
     def apply_plan(
@@ -4321,6 +4341,7 @@ class PatchEngine:
         # can therefore never mistake already dubbed bytes for game originals.
         manager = self._backup_manager(self.archives)
         with manager.operation_lock():
+            self.operation_guard()
             return self._apply_plan_locked(
                 plan,
                 manager,
@@ -4768,6 +4789,7 @@ class PatchEngine:
             raise PatcherError("Os arquivos do jogo ainda nao foram carregados.")
         probe = self._backup_manager(self.archives)
         with probe.operation_lock():
+            self.operation_guard()
             self._restore_current_backup_locked(probe)
 
     def _restore_current_backup_locked(self, probe: BackupManager) -> None:
@@ -4888,3 +4910,204 @@ def find_incomplete_backups(backup_root: Path | None = None) -> Iterable[Path]:
         } or isinstance(data.get("transaction"), dict):
             result.append(manifest_path)
     return tuple(result)
+
+
+def default_backup_root() -> Path:
+    """Raiz usada quando o usuário não escolheu outra; também guarda a trava."""
+
+    return _absolute_without_resolving(_default_backup_root())
+
+
+def backup_config_path() -> Path:
+    return default_backup_root().parent / "config.json"
+
+
+def load_backup_root() -> Path:
+    """Lê a escolha salva. Uma configuração ilegível nunca é ignorada."""
+
+    path = backup_config_path()
+    if not os.path.lexists(path):
+        return default_backup_root()
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or value.get("schema") != BACKUP_CONFIG_SCHEMA:
+            raise ValueError("schema")
+        root = value["backup_root"]
+        if not isinstance(root, str) or not Path(root).is_absolute():
+            raise ValueError("backup_root")
+    except (OSError, ValueError, KeyError) as exc:
+        raise BackupLocationError(
+            f"A configuração da pasta de backup está ilegível: '{path}'. "
+            "Escolha a pasta novamente no campo 'Pasta do backup'."
+        ) from exc
+    return _absolute_without_resolving(root)
+
+
+def require_backup_root() -> Path:
+    """Como ``load_backup_root``, mas recusa uma pasta escolhida que sumiu.
+
+    Sem isso, um disco desconectado faria uma instalação pendente passar
+    despercebida ou uma pasta vazia ser recriada no lugar do backup.
+    """
+
+    root = load_backup_root()
+    if root != default_backup_root() and not root.is_dir():
+        raise BackupLocationError(
+            f"A pasta de backup '{root}' não foi encontrada. Reconecte o disco "
+            "ou escolha outra pasta no campo 'Pasta do backup'."
+        )
+    return root
+
+
+def assert_backup_root_unchanged(expected: Path) -> None:
+    """Recusa continuar se outra janela trocou a pasta durante a preparação.
+
+    Deve rodar com a trava de operação em mãos, a mesma da troca de pasta.
+    """
+
+    if require_backup_root() != expected:
+        raise BackupLocationError(
+            "A pasta do backup foi alterada em outra janela durante a preparação. "
+            "Nenhum arquivo do jogo foi alterado; tente novamente."
+        )
+
+
+def _resolve_backup_choice(chosen: str) -> Path:
+    value = chosen.strip()
+    if not value or not Path(value).is_absolute():
+        raise BackupLocationError(
+            "Informe o caminho completo de uma pasta para o backup."
+        )
+    folder = _absolute_without_resolving(value)
+    if (
+        folder == default_backup_root()
+        or folder.name.casefold() == BACKUP_SUBDIRECTORY.casefold()
+    ):
+        root = folder
+    else:
+        root = folder / BACKUP_SUBDIRECTORY
+    for current in (root, *root.parents):
+        if (current / "eldenring.exe").is_file() or (
+            current / "Game" / "eldenring.exe"
+        ).is_file():
+            raise BackupLocationError(
+                f"A pasta '{folder}' fica dentro da pasta do jogo. A Steam pode "
+                "apagar arquivos ali; escolha outro local."
+            )
+    if (
+        _is_windows()
+        and root != default_backup_root()
+        and len(str(root)) > MAX_BACKUP_ROOT_LENGTH
+    ):
+        raise BackupLocationError(
+            f"O caminho '{root}' é longo demais para os arquivos do backup. "
+            "Escolha uma pasta mais próxima da raiz do disco."
+        )
+    return root
+
+
+def _installation_needing_backup(manifest_path: Path) -> Path | None:
+    """Jogo que ainda depende deste manifesto para ser restaurado, se houver.
+
+    Um jogo atualizado não pode mais ser restaurado por este backup e não
+    impede a troca de pasta. Quando não dá para saber (jogo ausente ou
+    manifesto ilegível), levanta ``BackupUnverifiedError``.
+    """
+
+    try:
+        value = json.loads(manifest_path.read_text(encoding="utf-8"))
+        state = value.get("state")
+        if state in {"prepared", "restored"}:
+            return None
+        game_dir = Path(value["game_dir"])
+        absent = BackupUnverifiedError(
+            f"O jogo '{game_dir}' não foi encontrado, mas o backup em "
+            f"'{manifest_path.parents[2]}' registra a dublagem instalada ou "
+            "interrompida nele."
+        )
+        if not game_dir.is_dir():
+            raise absent
+        if state != "applied":
+            return game_dir
+        for record in value["archives"]:
+            if not ARCHIVE_NAME_RE.fullmatch(record["bhd"]) or not (
+                BDT_NAME_RE.fullmatch(record["bdt"])
+            ):
+                return game_dir
+            bhd_path = game_dir / "sd" / record["bhd"]
+            bdt_path = game_dir / "sd" / record["bdt"]
+            if not bhd_path.is_file() or not bdt_path.is_file():
+                raise absent
+            if (
+                bdt_path.stat().st_size != record["bdt_size"]
+                or hashlib.sha256(bhd_path.read_bytes()).hexdigest()
+                != record["bhd_sha256"]
+            ):
+                return None
+        return game_dir
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise BackupUnverifiedError(
+            f"Não foi possível ler o registro do backup em '{manifest_path.parent}'."
+        ) from exc
+
+
+def _assert_backup_root_can_be_left(backup_root: Path) -> None:
+    """Recusa a troca se o backup ainda serve; uma recusa certa vem primeiro."""
+
+    try:
+        root = _ensure_safe_directory_tree(
+            backup_root, label="A raiz de backups", create=False
+        )
+        manifest_paths = _iter_backup_manifest_paths(root)
+    except (OSError, BackupError) as exc:
+        raise BackupUnverifiedError(
+            f"Não foi possível conferir o backup em '{backup_root}': {exc}"
+        ) from exc
+    unverified: BackupUnverifiedError | None = None
+    for manifest_path in manifest_paths:
+        try:
+            needed_by = _installation_needing_backup(manifest_path)
+        except BackupUnverifiedError as exc:
+            unverified = exc
+            continue
+        if needed_by is not None:
+            raise BackupLocationError(
+                f"O backup em '{root}' ainda é necessário para '{needed_by}'. "
+                "Restaure o áudio original com 'Corrigir áudio (restaurar)' antes "
+                "de trocar a pasta. Se a restauração falhar, use a Steam "
+                "(Verificar integridade dos arquivos) e mova a pasta do backup "
+                "para outro local, sem apagá-la."
+            )
+    if unverified is not None:
+        raise unverified
+
+
+def change_backup_root(chosen: str, *, allow_unverified: bool = False) -> Path:
+    """Valida e salva a pasta de backup escolhida, devolvendo a raiz efetiva.
+
+    ``allow_unverified`` só deve ser usado depois que o usuário confirmar o
+    abandono de uma pasta que não pôde ser conferida.
+    """
+
+    target = _resolve_backup_choice(chosen)
+    default = default_backup_root()
+    _ensure_safe_directory_tree(default, label="A raiz de backups")
+    with GameOperationLock(default / ".operation.lock"):
+        try:
+            current: Path | None = require_backup_root()
+        except BackupLocationError as exc:
+            if not allow_unverified:
+                raise BackupUnverifiedError(str(exc)) from exc
+            current = None
+        if current is not None and current != target:
+            try:
+                _assert_backup_root_can_be_left(current)
+            except BackupUnverifiedError:
+                if not allow_unverified:
+                    raise
+        _ensure_safe_directory_tree(target, label="A pasta do backup")
+        _atomic_json(
+            backup_config_path(),
+            {"schema": BACKUP_CONFIG_SCHEMA, "backup_root": str(target)},
+        )
+    return target
