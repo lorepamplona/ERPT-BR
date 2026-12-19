@@ -50,12 +50,18 @@ try:  # Suporta ``python -m patcher.patcher_gui`` e execucao direta do arquivo.
         ArchiveFingerprint,
         ArchiveProfileError,
         BackupError,
+        BackupUnverifiedError,
         CompatibilityError,
         GameArchiveProfile,
         LegacyBackupError,
         PatchEngine,
         PatcherError,
+        assert_backup_root_unchanged,
+        change_backup_root,
+        default_backup_root,
         find_incomplete_backups,
+        load_backup_root,
+        require_backup_root,
         validate_game_archive_profile,
         validate_game_directory,
     )
@@ -73,12 +79,18 @@ except ImportError:  # pragma: no cover - caminho usado pelo script interno
         ArchiveFingerprint,
         ArchiveProfileError,
         BackupError,
+        BackupUnverifiedError,
         CompatibilityError,
         GameArchiveProfile,
         LegacyBackupError,
         PatchEngine,
         PatcherError,
+        assert_backup_root_unchanged,
+        change_backup_root,
+        default_backup_root,
         find_incomplete_backups,
+        load_backup_root,
+        require_backup_root,
         validate_game_archive_profile,
         validate_game_directory,
     )
@@ -738,6 +750,7 @@ class PatcherApp(ctk.CTk):
                 pass
 
         self.path_var = ctk.StringVar(value="")
+        self.backup_var = ctk.StringVar(value="")
         self.status_var = ctk.StringVar(
             value=(
                 "Instalacao suspensa; restaure o audio original."
@@ -749,6 +762,7 @@ class PatcherApp(ctk.CTk):
             value=f"ERPT-BR {PATCHER_VERSION} | alvo: Elden Ring {SUPPORTED_GAME_VERSION}"
         )
         self._build_interface()
+        self._show_configured_backup_root()
         detected = find_elden_ring()
         if detected:
             self._begin_operation("startup_check")
@@ -762,7 +776,9 @@ class PatcherApp(ctk.CTk):
                 f"{build_info.build_id or 'nao identificado'}"
             )
             try:
-                pending = self._pending_transactions(detected)
+                pending = self._pending_transactions(
+                    detected, self._require_backup_root()
+                )
             except (PatcherError, OSError) as exc:
                 self._set_stage(
                     "startup_backup_check",
@@ -891,7 +907,7 @@ class PatcherApp(ctk.CTk):
             font=ctk.CTkFont(UI_FONT, 13, "bold"),
         ).pack(fill="x", padx=16, pady=(13, 6))
         row = ctk.CTkFrame(path_card, fg_color="transparent")
-        row.pack(fill="x", padx=16, pady=(0, 14))
+        row.pack(fill="x", padx=16, pady=(0, 8))
         self.path_entry = ctk.CTkEntry(
             row,
             textvariable=self.path_var,
@@ -910,6 +926,46 @@ class PatcherApp(ctk.CTk):
             command=self._browse,
         )
         self.browse_button.pack(side="right")
+
+        ctk.CTkLabel(
+            path_card,
+            text="Pasta do backup (cerca de 2,6 GB)",
+            text_color=TEXT,
+            anchor="w",
+            font=ctk.CTkFont(UI_FONT, 13, "bold"),
+        ).pack(fill="x", padx=16, pady=(0, 6))
+        backup_row = ctk.CTkFrame(path_card, fg_color="transparent")
+        backup_row.pack(fill="x", padx=16, pady=(0, 14))
+        # Somente leitura: toda troca passa pela validação dos botões.
+        self.backup_entry = ctk.CTkEntry(
+            backup_row,
+            textvariable=self.backup_var,
+            height=36,
+            fg_color=CARD_LIGHT,
+            text_color=TEXT,
+            state="readonly",
+        )
+        self.backup_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.backup_default_button = ctk.CTkButton(
+            backup_row,
+            text="Padrão",
+            width=80,
+            height=36,
+            fg_color="#343449",
+            hover_color="#484860",
+            command=self._use_default_backup,
+        )
+        self.backup_default_button.pack(side="right")
+        self.backup_button = ctk.CTkButton(
+            backup_row,
+            text="Selecionar",
+            width=105,
+            height=36,
+            fg_color="#343449",
+            hover_color="#484860",
+            command=self._browse_backup,
+        )
+        self.backup_button.pack(side="right", padx=(0, 8))
 
         action_row = ctk.CTkFrame(self, fg_color="transparent")
         action_row.pack(fill="x", padx=30, pady=(0, 12))
@@ -995,6 +1051,60 @@ class PatcherApp(ctk.CTk):
         selected = filedialog.askdirectory(title="Selecione a pasta ELDEN RING/Game")
         if selected:
             self.path_var.set(selected)
+
+    @staticmethod
+    def _require_backup_root() -> Path:
+        return require_backup_root()
+
+    def _show_configured_backup_root(self) -> None:
+        try:
+            self.backup_var.set(str(load_backup_root()))
+        except BackupError as exc:
+            self._log(f"Aviso: {exc}")
+
+    def _browse_backup(self) -> None:
+        selected = filedialog.askdirectory(title="Selecione onde guardar o backup")
+        if selected:
+            self._apply_backup_choice(selected)
+
+    def _use_default_backup(self) -> None:
+        self._apply_backup_choice(str(default_backup_root()))
+
+    def _apply_backup_choice(self, chosen: str) -> None:
+        try:
+            try:
+                target = change_backup_root(chosen)
+            except BackupUnverifiedError as exc:
+                if not messagebox.askyesno(
+                    "Pasta do backup indisponível",
+                    f"{exc}\n\nTrocar assim mesmo? Se a pasta escolhida for a que "
+                    "contém o backup, nada se perde. Caso contrário, e se a dublagem "
+                    "estiver instalada, só a Steam (Verificar integridade dos "
+                    "arquivos) poderá desfazê-la.",
+                    icon="warning",
+                    default="no",
+                ):
+                    return
+                target = change_backup_root(chosen, allow_unverified=True)
+        except (PatcherError, OSError) as exc:
+            messagebox.showerror("Pasta do backup não alterada", str(exc))
+            return
+        self.backup_var.set(str(target))
+        self._log(f"Pasta do backup: {target}")
+        game = self.path_var.get().strip()
+        if not game:
+            return
+        try:
+            pending = PatcherApp._pending_transactions(Path(game), target)
+        except (PatcherError, OSError) as exc:
+            self._log(f"Aviso: {exc}")
+            return
+        if pending:
+            messagebox.showwarning(
+                "Recuperação necessária",
+                "Esta pasta de backup registra uma instalação interrompida deste "
+                "jogo. Não abra o jogo agora. Use 'Corrigir áudio (restaurar)'.",
+            )
 
     @staticmethod
     def _diagnostic_path_key(value: str | Path | None) -> str | None:
@@ -1390,10 +1500,10 @@ class PatcherApp(ctk.CTk):
         self.destroy()
 
     @staticmethod
-    def _pending_transactions(game_dir: Path) -> list[Path]:
+    def _pending_transactions(game_dir: Path, backup_root: Path) -> list[Path]:
         expected = game_dir.resolve()
         result: list[Path] = []
-        for manifest_path in find_incomplete_backups():
+        for manifest_path in find_incomplete_backups(backup_root):
             try:
                 value = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if not isinstance(value, dict) or not isinstance(
@@ -1455,6 +1565,8 @@ class PatcherApp(ctk.CTk):
         self.install_button.configure(state=state)
         self.restore_button.configure(state=state)
         self.browse_button.configure(state=state)
+        self.backup_button.configure(state=state)
+        self.backup_default_button.configure(state=state)
         self.path_entry.configure(state=state)
 
     def _report_failure(
@@ -1496,7 +1608,7 @@ class PatcherApp(ctk.CTk):
         lexical_game_dir = Path(selected_path).expanduser().absolute()
         game_dir = validate_game_directory(selected_path)
         self._set_stage("backup_check", "Verificando recuperacoes pendentes...")
-        pending = self._pending_transactions(game_dir)
+        pending = self._pending_transactions(game_dir, self._require_backup_root())
         if pending:
             self._log(
                 "Transacao interrompida detectada. O backup verificado sera usado para "
@@ -1595,9 +1707,17 @@ class PatcherApp(ctk.CTk):
                     "arquivo do jogo foi alterado."
                 )
 
+            backup_root = self._require_backup_root()
+            self._ui(lambda: self.backup_var.set(str(backup_root)))
+            self._log(f"Pasta do backup: {backup_root}")
             engine = PatchEngine(
                 game_dir,
                 log=self._log,
+                backup_root=backup_root,
+                lock_root=default_backup_root(),
+                operation_guard=lambda: assert_backup_root_unchanged(
+                    backup_root
+                ),
                 precommit_guard=lambda: self._precommit_guard(
                     game_dir, selected_path
                 ),
@@ -1758,9 +1878,17 @@ class PatcherApp(ctk.CTk):
             failures: list[str] = []
             audio_restored = False
 
+            backup_root = self._require_backup_root()
+            self._ui(lambda: self.backup_var.set(str(backup_root)))
+            self._log(f"Pasta do backup: {backup_root}")
             engine = PatchEngine(
                 game_dir,
                 log=self._log,
+                backup_root=backup_root,
+                lock_root=default_backup_root(),
+                operation_guard=lambda: assert_backup_root_unchanged(
+                    backup_root
+                ),
                 precommit_guard=lambda: self._precommit_guard(
                     game_dir, selected_path
                 ),

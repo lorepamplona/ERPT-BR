@@ -202,10 +202,23 @@ o envio continua manual e a issue será pública.
 
 ## Backup, restauração e atualizações
 
-O backup fica em `%LOCALAPPDATA%\ERPT-BR\backups` no Windows. No Linux, fica em
-`$XDG_STATE_HOME/ERPT-BR/backups` quando essa variável está definida, ou em
-`~/.local/state/ERPT-BR/backups` por padrão. Ele é vinculado à instalação
-selecionada e ao perfil real dos arquivos de áudio. O patcher
+Por padrão, o backup fica em `%LOCALAPPDATA%\ERPT-BR\backups` no Windows. No
+Linux, fica em `$XDG_STATE_HOME/ERPT-BR/backups` quando essa variável está
+definida, ou em `~/.local/state/ERPT-BR/backups`.
+
+Para guardá-lo em outro disco, use o botão **Selecionar** do campo **Pasta do
+backup** (cerca de 2,6 GB são necessários). O programa cria a subpasta
+`ERPT-BR-backups` no local escolhido e lembra a escolha; o botão **Padrão**
+volta ao local original. Enquanto a dublagem estiver instalada, a troca de pasta
+é recusada: restaure o áudio antes. Se o programa não conseguir conferir isso
+(jogo ou disco ausente, registro ilegível), ele pede confirmação antes de trocar.
+Se o disco escolhido estiver desconectado, o programa avisa em vez de usar outro
+local. Pastas dentro do jogo e caminhos longos demais não são aceitos. A escolha
+fica em `config.json`, na pasta `ERPT-BR` do local padrão. Backups antigos não
+são apagados da pasta anterior.
+
+O backup é vinculado à instalação selecionada e ao perfil real dos arquivos de
+áudio. O patcher
 autentica os BHDs, os tamanhos dos BDTs e o SHA-256 completo dos BDTs originais,
 prepara cópias temporárias, registra um journal transacional e relê o resultado
 antes de anunciar sucesso. Um backup fora desse perfil nunca é restaurado sobre

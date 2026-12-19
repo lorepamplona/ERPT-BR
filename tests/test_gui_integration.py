@@ -952,11 +952,15 @@ class GuiIntegrationTests(unittest.TestCase):
         app.restore_button = mock.Mock()
         app.browse_button = mock.Mock()
         app.path_entry = mock.Mock()
+        app.backup_button = mock.Mock()
+        app.backup_default_button = mock.Mock()
         app.report_button = mock.Mock()
 
         patcher_gui.PatcherApp._set_busy(app, True)
 
         self.assertTrue(app._busy)
+        app.backup_button.configure.assert_called_once_with(state="disabled")
+        app.backup_default_button.configure.assert_called_once_with(state="disabled")
         app.report_button.configure.assert_not_called()
 
     def test_optional_movie_payload_is_detected_before_install(self) -> None:
